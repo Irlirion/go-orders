@@ -13,7 +13,7 @@ import (
 
 // Run from the project root, just like make run.
 func TestSwagger(t *testing.T) {
-	router := handler.NewRouter(nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	router := handler.NewRouter(nil, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	for path, want := range map[string]string{
 		"/swagger/":             "SwaggerUIBundle",
 		"/swagger/swagger.json": "/api/v1/orders",

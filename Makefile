@@ -24,3 +24,8 @@ check: fmt vet test build
 .PHONY: swagger
 swagger:
 	go run github.com/swaggo/swag/cmd/swag@v1.16.4 init -g cmd/api/main.go -o docs --outputTypes json
+
+.PHONY: proto
+proto:
+	protoc -I proto --go_out=. --go_opt=module=example.com/order-service \
+	  --go-grpc_out=. --go-grpc_opt=module=example.com/order-service proto/shop/v1/*.proto

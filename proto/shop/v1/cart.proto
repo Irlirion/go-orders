@@ -1,0 +1,29 @@
+syntax = "proto3";
+package shop.v1;
+option go_package = "example.com/order-service/internal/gen/shop/v1;shop";
+import "shop/v1/catalog.proto";
+import "shop/v1/orders.proto";
+import "google/protobuf/empty.proto";
+
+service Cart {
+  rpc Get(Owner) returns (Basket);
+  rpc SetItem(SetQuantity) returns (google.protobuf.Empty);
+  rpc Clear(Owner) returns (google.protobuf.Empty);
+  rpc Checkout(Owner) returns (Order);
+}
+
+// The gateway takes the owner exclusively from a verified JWT.
+message Owner { string user_id = 1; }
+message SetQuantity {
+  string user_id = 1;
+  int64 product_id = 2;
+  int64 quantity = 3; // Absolute quantity. Zero removes the product.
+}
+message Line {
+  Product product = 1;
+  int64 quantity = 2;
+}
+message Basket {
+  repeated Line items = 1;
+  int64 total_price = 2;
+}

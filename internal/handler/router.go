@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"time"
 
 	"example.com/order-service/internal/order"
 	"github.com/go-chi/chi/v5"
@@ -27,12 +28,16 @@ type Handler struct {
 	logger  *slog.Logger
 }
 
-func NewRouter(service OrderService, logger *slog.Logger) http.Handler {
+func NewRouter(service OrderService, logger *slog.Logger, shop *Shop) http.Handler {
 	h := &Handler{service: service, logger: logger}
 	router := chi.NewRouter()
 	router.Use(middleware.RequestID)
 	router.Use(requestLoggingMiddleware(logger))
 	router.Use(recoveryMiddleware(logger))
+	router.Use(middleware.Timeout(8 * time.Second))
+	if shop != nil {
+		shop.routes(router)
+	}
 	router.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, 404, errorResponse{"route not found", "NOT_FOUND"})
 	})

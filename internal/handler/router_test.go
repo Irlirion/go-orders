@@ -17,7 +17,7 @@ import (
 var testLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 func TestMethodNotAllowed(t *testing.T) {
-	router := NewRouter(nil, testLogger)
+	router := NewRouter(nil, testLogger, nil)
 	for path, allow := range map[string]string{
 		"/health":                  "GET",
 		"/api/v1/orders":           "GET, POST",
@@ -45,7 +45,7 @@ func TestRecoveryReturnsSafeError(t *testing.T) {
 }
 
 func TestOrderAPI(t *testing.T) {
-	router := NewRouter(service.NewOrderService(memory.NewOrderRepository()), testLogger)
+	router := NewRouter(service.NewOrderService(memory.NewOrderRepository()), testLogger, nil)
 	const base = "/api/v1/orders"
 	for _, tc := range []struct {
 		method, path, body string

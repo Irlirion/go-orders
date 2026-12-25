@@ -35,11 +35,12 @@ func (s *OrderService) Create(ctx context.Context, input order.CreateOrderInput)
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	return s.repository.Create(ctx, order.Order{
-		Items:      input.Items,
-		TotalPrice: total,
-		Status:     order.StatusNew,
-		CreatedAt:  now,
-		History:    []order.StatusChange{{Status: order.StatusNew, ChangedAt: now}},
+		CheckoutKey: input.CheckoutKey,
+		Items:       input.Items,
+		TotalPrice:  total,
+		Status:      order.StatusNew,
+		CreatedAt:   now,
+		History:     []order.StatusChange{{Status: order.StatusNew, ChangedAt: now}},
 	})
 }
 

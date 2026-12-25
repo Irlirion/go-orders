@@ -1,3 +1,12 @@
+x-service: &service
+  build: .
+  stop_grace_period: 15s
+  healthcheck:
+    test: ["CMD", "/app/probe"]
+    interval: 3s
+    timeout: 3s
+    retries: 15
+
 services:
   db:
     image: postgres:16-alpine
@@ -10,21 +19,74 @@ services:
     volumes:
       - data:/var/lib/postgresql/data
       - ./migrations/001_orders.up.sql:/docker-entrypoint-initdb.d/001_orders.sql:ro
+      - ./migrations/002_checkout.up.sql:/docker-entrypoint-initdb.d/002_checkout.sql:ro
       - ./migrations:/migrations:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "orders", "-d", "orders"]
       interval: 2s
       timeout: 3s
       retries: 20
-  api:
-    build: .
+  cart-db:
+    image: postgres:16-alpine
     environment:
+      POSTGRES_USER: cart
+      POSTGRES_DB: cart
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - cart-data:/var/lib/postgresql/data
+      - ./migrations/cart/001_cart.up.sql:/docker-entrypoint-initdb.d/001_cart.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "cart", "-d", "cart"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  orders:
+    <<: *service
+    command: ["/app/orders"]
+    environment:
+      GRPC_ADDR: ":50051"
       DATABASE_URL: postgres://orders:${POSTGRES_PASSWORD}@db:5432/orders?sslmode=disable
-    ports:
-      - "127.0.0.1:8080:8080"
     depends_on:
       db:
         condition: service_healthy
-    stop_grace_period: 15s
+  catalog:
+    <<: *service
+    command: ["/app/catalog"]
+    environment:
+      GRPC_ADDR: ":50051"
+  cart:
+    <<: *service
+    command: ["/app/cart"]
+    environment:
+      GRPC_ADDR: ":50051"
+      DATABASE_URL: postgres://cart:${POSTGRES_PASSWORD}@cart-db:5432/cart?sslmode=disable
+      CATALOG_ADDR: catalog:50051
+      ORDERS_ADDR: orders:50051
+    depends_on:
+      cart-db:
+        condition: service_healthy
+      catalog:
+        condition: service_healthy
+      orders:
+        condition: service_healthy
+  api:
+    <<: *service
+    environment:
+      DEMO_USERS: ${DEMO_USERS:?copy .env.example to .env}
+      JWT_SECRET: ${JWT_SECRET:-}
+      ORDERS_ADDR: orders:50051
+      CATALOG_ADDR: catalog:50051
+      CART_ADDR: cart:50051
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      cart:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
 volumes:
   data:
+  cart-data:

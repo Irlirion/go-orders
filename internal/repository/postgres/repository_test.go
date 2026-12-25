@@ -40,9 +40,15 @@ func TestPostgres(t *testing.T) {
 	exec("CREATE SCHEMA " + schema)
 	defer exec("DROP SCHEMA " + schema + " CASCADE")
 	migrate := func(direction string) {
-		data, err := os.ReadFile("../../../migrations/001_orders." + direction + ".sql")
-		require.NoError(t, err)
-		exec(string(data))
+		files := []string{"001_orders", "002_checkout"}
+		if direction == "down" {
+			files[0], files[1] = files[1], files[0]
+		}
+		for _, file := range files {
+			data, err := os.ReadFile("../../../migrations/" + file + "." + direction + ".sql")
+			require.NoError(t, err)
+			exec(string(data))
+		}
 	}
 	migrate("up")
 	migrate("down")
@@ -92,6 +98,15 @@ func TestPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, completed, got)
 	require.Len(t, got.History, 3)
+	input.CheckoutKey = "a0000000-0000-4000-8000-000000000001"
+	checkout, err := s.Create(ctx, input)
+	require.NoError(t, err)
+	retry, err := s.Create(ctx, input)
+	require.NoError(t, err)
+	require.Equal(t, checkout.ID, retry.ID)
+	list, err := s.List(ctx)
+	require.NoError(t, err)
+	require.Len(t, list, 3)
 	stopped, stop := context.WithCancel(ctx)
 	stop()
 	_, err = s.List(stopped)

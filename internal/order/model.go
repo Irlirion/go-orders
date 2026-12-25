@@ -24,16 +24,18 @@ type StatusChange struct {
 }
 
 type Order struct {
-	ID         int64          `json:"id" validate:"required,min=1" format:"int64"`
-	Items      []Item         `json:"items" validate:"required,min=1"`
-	TotalPrice int64          `json:"total_price" validate:"required,min=1" format:"int64"`
-	Status     Status         `json:"status" validate:"required"`
-	CreatedAt  time.Time      `json:"created_at" validate:"required" format:"date-time"`
-	History    []StatusChange `json:"-"`
+	CheckoutKey string         `json:"-"`
+	ID          int64          `json:"id" validate:"required,min=1" format:"int64"`
+	Items       []Item         `json:"items" validate:"required,min=1"`
+	TotalPrice  int64          `json:"total_price" validate:"required,min=1" format:"int64"`
+	Status      Status         `json:"status" validate:"required"`
+	CreatedAt   time.Time      `json:"created_at" validate:"required" format:"date-time"`
+	History     []StatusChange `json:"-"`
 }
 
 type CreateOrderInput struct {
-	Items []Item `json:"items" validate:"required,min=1"`
+	CheckoutKey string `json:"-"`
+	Items       []Item `json:"items" validate:"required,min=1"`
 }
 
 type UpdateStatusInput struct {

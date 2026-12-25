@@ -1,61 +1,141 @@
 # Сервис заказов
 
-REST API на Go 1.22+ и chi. Сервис сохраняет заказы в PostgreSQL через database/sql и lib/pq.
-Список упорядочен по ID, история доступна отдельно и начинается со статуса new.
+HTTP-шлюз на Go и chi обслуживает исходный REST API заказов, каталог и личные корзины.
+Три внутренних сервиса работают по gRPC. Заказы и корзины хранятся в отдельных PostgreSQL 16.
 
 ## Быстрый запуск
 
-Нужны Docker с Compose v2 и свободные порты 8080 и 55432. Образы используют Go 1.26 и PostgreSQL 16.
+Нужны Docker с Compose v2 и свободные порты 8080 и 55432. Образ собирается на Go 1.26.
+Для локальной разработки нужен Go 1.24+ с поддержкой версий зависимостей из go.mod.
 
 ```sh
 git clone https://github.com/Irlirion/go-orders.git
 cd go-orders
 cp .env.example .env
-docker compose up -d --build
+docker compose up --build --wait
 docker compose ps
 curl http://localhost:8080/health
 ```
 
-При первом старте на пустом томе PostgreSQL применяет migrations/001_orders.up.sql.
-Compose запускает API после успешной проверки БД. Команда `docker compose down` сохраняет том.
+Дождитесь статуса healthy у всех шести контейнеров. PostgreSQL выполняет миграции при первом старте на пустых томах. Команда `docker compose down` сохраняет данные.
+`GET /health` проверяет доступность HTTP-шлюза. Compose отдельно проверяет gRPC Health и подключение к обеим БД.
+
 [Swagger UI](http://localhost:8080/swagger/) загружает JS и CSS с jsDelivr.
 [Swagger JSON](http://localhost:8080/swagger/swagger.json) доступен локально.
 [Обновление документации](docs/README.md).
+
+### Обновление с версии, где была только база заказов
+
+Если уже есть том с применённой 001_orders, добавьте строки DEMO_USERS и JWT_SECRET из .env.example в свой .env. Один раз примените 002 без удаления данных.
+
+```sh
+docker compose up -d --wait db
+docker compose exec -T db psql -U orders -d orders -v ON_ERROR_STOP=1 < migrations/002_checkout.up.sql
+docker compose up --build --wait
+```
+
+## Архитектура и границы сервисов
+
+```mermaid
+flowchart LR
+    Client[HTTP клиент] -->|REST + JSON| API[Шлюз]
+    API -->|gRPC| Orders[Заказы]
+    API -->|gRPC| Cart[Корзина]
+    API -->|gRPC| Catalog[Каталог]
+    Cart -->|List и Get| Catalog
+    Cart -->|Create| Orders
+    Orders --> DB[(БД заказов)]
+    Cart --> CDB[(БД корзин)]
+```
+
+| Процесс | Ответственность и причина выделения |
+|---|---|
+| [api](cmd/api) | Один внешний HTTP-контракт. Шлюз проверяет JWT, извлекает владельца из sub и преобразует ошибки gRPC в HTTP. Подключений к БД у него нет. |
+| [catalog](internal/catalog) | Единый источник названий и цен. В демо ассортимент состоит из трёх товаров для чтения. Его можно менять независимо от уже созданных заказов. |
+| [cart](internal/cart) | Хранит изменяемый набор ID и количеств для каждого пользователя. Получает актуальные цены из каталога и передаёт снимок позиций в Orders.Create. |
+| [orders](cmd/orders) | Фиксирует цены и итог на момент создания, проверяет переходы статусов и хранит историю. После создания заказа чтение не зависит от каталога и корзины. |
+
+При оформлении сервис корзины блокирует строку владельца через SELECT FOR UPDATE. После успешного Orders.Create он удаляет корзину и фиксирует локальную транзакцию. Параллельное оформление пустой корзины получит 409.
+У каждой версии корзины свой UUID. Если заказ уже записан, а ответ потерян, повтор с той же версией вернёт тот же заказ благодаря UNIQUE по checkout_key. Изменение состава создаёт новую версию. У двух БД отдельные транзакции, поэтому после сетевой ошибки повторяйте оформление до редактирования корзины.
+
+## Проверка расширений
+
+Публичные маршруты заказов сохранены по контракту КР №1. Каталог тоже открыт. JWT требуется для всех операций с корзиной, включая оформление. В Swagger нажмите Authorize и вставьте `Bearer <access_token>` целиком. Пример для bash/zsh использует Python 3 для извлечения токена.
+
+```sh
+api=http://localhost:8080/api/v1
+curl "$api/catalog"
+curl "$api/catalog/1"
+curl -i "$api/cart"
+token=$(curl -fsS "$api/auth/login" -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"alice-demo"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+auth="Authorization: Bearer $token"
+curl -i -X PUT "$api/cart/items/1" -H "$auth" -H 'Content-Type: application/json' -d '{"quantity":2}'
+curl "$api/cart" -H "$auth"
+curl -i -X POST "$api/cart/checkout" -H "$auth"
+curl "$api/cart" -H "$auth"
+curl -i -X POST "$api/cart/checkout" -H "$auth"
+docker compose logs --tail=15 api cart catalog orders
+```
+
+На пустой корзине ожидайте 401 без токена, 204 после PUT, две клавиатуры на сумму 300000 при чтении, 201 при оформлении и 409 при повторе. В логах видны полные имена gRPC-методов и коды ответа.
+PUT задаёт количество от 0 до 1000, ноль удаляет позицию. DELETE /api/v1/cart очищает корзину.
+Для проверки изоляции войдите как bob с паролем bob-demo, пока у alice есть товары.
+
+### Proto-контракты
+
+[orders.proto](proto/shop/v1/orders.proto), [catalog.proto](proto/shop/v1/catalog.proto) и [cart.proto](proto/shop/v1/cart.proto) описывают сообщения и RPC в пакете shop.v1.
+[Сгенерированные клиенты и серверные интерфейсы](internal/gen/shop/v1) включены в Git. Для повторной генерации установите protoc (проверено с 29.3) и выполните команды ниже.
+
+```sh
+go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1
+export PATH="$(go env GOPATH)/bin:$PATH"
+make proto
+git diff --exit-code -- internal/gen
+```
 
 ### Окружение
 
 | Переменная | Назначение |
 |---|---|
-| HTTP_ADDR | Адрес локального процесса, по умолчанию :8080. В Compose порт API опубликован на 127.0.0.1:8080. |
-| DATABASE_URL | Обязательный URL PostgreSQL. Для локального запуска используется localhost:55432, внутри Compose — db:5432. |
-| POSTGRES_PASSWORD | Пароль пользователя orders при инициализации тома. Compose подставляет его в URL API. |
+| HTTP_ADDR | Шлюз слушает :8080. Compose публикует его на 127.0.0.1:8080. |
+| GRPC_ADDR | Адрес каждого gRPC-сервера. В Compose каждый слушает :50051 в своём контейнере. |
+| ORDERS_ADDR, CATALOG_ADDR, CART_ADDR | Адреса для gRPC-клиентов. Локально по умолчанию 127.0.0.1 с портами 50051, 50052, 50053 соответственно. |
+| DATABASE_URL | Свой URL PostgreSQL у orders и cart. В .env.example указан URL базы заказов с хоста. |
+| POSTGRES_PASSWORD | Пароль для инициализации локальных БД. Compose подставляет его в URL сервисов. |
+| DEMO_USERS | JSON-объект с парами логин и пароль для локального демо. |
+| JWT_SECRET | Ключ HS256 от 32 байт. При пустом значении шлюз создаёт случайный ключ при старте, после перезапуска потребуется войти заново. Токен действует 15 минут. |
 | TEST_DATABASE_URL | URL отдельной БД orders_test для интеграционных тестов. |
+| SHOP_E2E | Значение 1 включает сквозные тесты на localhost:8080. |
 
-Значения .env.example предназначены только для локального демо. При смене пароля до первого запуска обновите также DATABASE_URL. Для удалённой базы используйте TLS.
+Конфигурация предназначена для локальной защиты. Демо-пароли общедоступны, соединения внутри Compose работают без TLS, исходный API показывает все заказы. Не публикуйте этот стенд в интернете. В Git хранится только .env.example.
 
-### Запуск из исходников
+### Запуск из исходников и миграции
 
-Из корня проекта с подготовленным .env запустите только БД. Если API уже работает в Compose, сначала остановите его командой `docker compose stop api`.
+Для запуска без Docker подготовьте две пустые базы PostgreSQL 16. Задайте DATABASE_URL для заказов, CART_DATABASE_URL для корзины и экспортируйте DEMO_USERS из .env.example. CART_DATABASE_URL здесь служит переменной оболочки. При старте через Compose на свежих томах эти команды не нужны.
 
 ```sh
-docker compose up -d --wait db
-set -a
-. ./.env
-set +a
 go mod download
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_orders.up.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/002_checkout.up.sql
+psql "$CART_DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/cart/001_cart.up.sql
+```
+
+Запустите каждую команду в отдельном терминале с теми же переменными окружения.
+
+```sh
+go run ./cmd/catalog
+go run ./cmd/orders
+DATABASE_URL="$CART_DATABASE_URL" go run ./cmd/cart
 make run
 ```
 
-Для отдельной пустой базы укажите её DATABASE_URL и выполните миграцию через psql.
-На уже инициализированном томе Compose повторно применять 001 не нужно.
+Откат удаляет таблицы и данные сервиса. Выполняйте только на одноразовых БД.
 
 ```sh
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_orders.up.sql
-```
-
-Откат удаляет таблицы и данные сервиса. Выполняйте только на одноразовой БД.
-
-```sh
+psql "$CART_DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/cart/001_cart.down.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/002_checkout.down.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_orders.down.sql
 ```
 
@@ -75,8 +155,9 @@ for status in processing completed cancelled; do
   curl -i -X PATCH "$orders/$id/status" -H 'Content-Type: application/json' -d "{\"status\":\"$status\"}"
 done
 curl "$orders/$id/history"
-docker compose restart api
-docker compose logs api
+docker compose restart orders api
+docker compose up --wait
+docker compose logs --tail=10 orders api
 curl "$orders/$id"
 curl "$orders/$id/history"
 ```
@@ -95,6 +176,14 @@ go vet ./...
 go build ./...
 ```
 
+Для сквозных тестов используйте отдельный демостенд с .env.example и запущенным Compose. Тесты очищают корзины alice и bob и создают заказы.
+
+```sh
+SHOP_E2E=1 go test -race -count=1 -v ./tests
+```
+
+- TestTokens проверяет срок действия, подпись, алгоритм и аудиторию JWT.
+- TestShop проверяет авторизацию, изоляцию корзин, защиту цены и оформление. TestConcurrentCheckout проверяет одновременные запросы.
 - TestTransitions проверяет все пары статусов, включая неизвестный целевой статус.
 - TestOrderAPI проверяет маршруты, HTTP-коды, JSON и идентификаторы запросов.
 - TestPostgres создаёт временную схему в orders_test, применяет up/down/up, проверяет чтение, конфликт записей и отмену контекста. Ограничение CHECK имитирует сбой записи истории после изменения заказа. Тест проверяет откат и удаляет временную схему. Без TEST_DATABASE_URL он пропускается.
@@ -206,10 +295,10 @@ go build ./...
 
 Внутренние детали ошибок не должны возвращаться клиенту. Для неподдерживаемого метода chi возвращает 405 с заголовком Allow и пустым телом.
 
-## Архитектура
+## Путь запроса заказа
 
 ```text
-HTTP request → handler → service → repository → PostgreSQL
+HTTP request → handler → gRPC → service → repository → PostgreSQL
 ```
 
 - `handler` читает HTTP-запрос, валидирует его формат, вызывает сервис и преобразует результат в HTTP-ответ;
@@ -227,7 +316,7 @@ CHECK запрещает неположительные цены и количе
 При PATCH сервис проверяет переход. Репозиторий обновляет строку по ID и ожидаемому старому статусу и добавляет событие в той же транзакции.
 Если другой запрос уже изменил статус, UPDATE затронет ноль строк, клиент получит 409. Ошибка до Commit приводит к Rollback.
 
-Контекст запроса проходит от r.Context() через сервис до BeginTx и SQL-запросов.
+Шлюз ограничивает время запроса 8 секундами. Дедлайн и отмена r.Context() передаются через gRPC в контекст сервиса, затем в BeginTx и SQL-запросы.
 При запуске PingContext проверяет соединение за 5 секунд. Пул допускает 20 открытых и 5 простаивающих соединений.
 При SIGINT или SIGTERM сервер прекращает приём запросов, ждёт активные до 10 секунд, затем закрывает оставшиеся соединения и пул БД.
 

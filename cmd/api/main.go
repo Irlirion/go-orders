@@ -2,58 +2,55 @@ package main
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
+	"example.com/order-service/internal/auth"
+	pb "example.com/order-service/internal/gen/shop/v1"
 	"example.com/order-service/internal/handler"
-	"example.com/order-service/internal/repository/postgres"
-	"example.com/order-service/internal/service"
+	"example.com/order-service/internal/platform"
+	"example.com/order-service/internal/rpc"
 )
 
 // @title Orders API
-// @version 1.0
-// @description PostgreSQL-backed order management and status history.
+// @version 2.0
+// @description HTTP gateway for orders, catalog and cart.
 // @BasePath /
-func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(logger); err != nil {
-		logger.Error("service stopped", "error", err)
-		os.Exit(1)
-	}
-}
+// @securityDefinitions.apikey Bearer
+// @in header
+// @name Authorization
+// @description Enter Bearer followed by a space and the token from /api/v1/auth/login.
+func main() { platform.Main(run) }
 
-func run(logger *slog.Logger) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		return errors.New("DATABASE_URL is required")
-	}
-	db, err := sql.Open("postgres", dsn)
+func run(ctx context.Context) error {
+	tokens, err := auth.New(os.Getenv("JWT_SECRET"), os.Getenv("DEMO_USERS"))
 	if err != nil {
-		return errors.New("invalid database configuration")
+		return err
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(20)
-	db.SetMaxIdleConns(5)
-	db.SetConnMaxLifetime(30 * time.Minute)
-	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err = db.PingContext(startup)
-	cancel()
+	orders, err := platform.Dial("ORDERS_ADDR", "127.0.0.1:50051")
 	if err != nil {
-		return errors.New("database connection failed")
+		return err
 	}
-	address := os.Getenv("HTTP_ADDR")
-	if address == "" {
-		address = ":8080"
+	defer orders.Close()
+	catalog, err := platform.Dial("CATALOG_ADDR", "127.0.0.1:50052")
+	if err != nil {
+		return err
 	}
-	router := handler.NewRouter(service.NewOrderService(postgres.New(db)), logger)
+	defer catalog.Close()
+	cart, err := platform.Dial("CART_ADDR", "127.0.0.1:50053")
+	if err != nil {
+		return err
+	}
+	defer cart.Close()
+	address := platform.Env("HTTP_ADDR", ":8080")
+	logger := slog.Default()
+	router := handler.NewRouter(rpc.Client{Orders: pb.NewOrdersClient(orders)}, logger, &handler.Shop{
+		Tokens:  tokens,
+		Catalog: pb.NewCatalogClient(catalog),
+		Cart:    pb.NewCartClient(cart),
+	})
 	server := &http.Server{Addr: address, Handler: router, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()

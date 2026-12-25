@@ -19,8 +19,12 @@ func (r *Repository) Create(ctx context.Context, o order.Order) (order.Order, er
 		return order.Order{}, err
 	}
 	defer tx.Rollback()
-	err = tx.QueryRowContext(ctx, `INSERT INTO orders(total_price,status,created_at)
- VALUES ($1,$2,$3) RETURNING id`, o.TotalPrice, o.Status, o.CreatedAt).Scan(&o.ID)
+	err = tx.QueryRowContext(ctx, `INSERT INTO orders(total_price,status,created_at,checkout_key)
+ VALUES ($1,$2,$3,NULLIF($4,'')::uuid) ON CONFLICT (checkout_key) DO NOTHING RETURNING id`, o.TotalPrice, o.Status, o.CreatedAt, o.CheckoutKey).Scan(&o.ID)
+	if err == sql.ErrNoRows {
+		// A previous checkout committed but its response may have been lost.
+		return scanOrder(tx.QueryRowContext(ctx, selectOrders+" WHERE o.checkout_key=$1", o.CheckoutKey))
+	}
 	if err != nil {
 		return order.Order{}, err
 	}

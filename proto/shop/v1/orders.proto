@@ -1,0 +1,41 @@
+syntax = "proto3";
+package shop.v1;
+option go_package = "example.com/order-service/internal/gen/shop/v1;shop";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service Orders {
+  rpc Create(CreateOrder) returns (Order);
+  rpc List(google.protobuf.Empty) returns (OrderList);
+  rpc Get(OrderID) returns (Order);
+  rpc UpdateStatus(ChangeStatus) returns (Order);
+  rpc History(OrderID) returns (StatusHistory);
+}
+
+message OrderID { int64 id = 1; }
+message Item {
+  string name = 1;
+  int64 quantity = 2;
+  int64 price = 3;
+}
+message CreateOrder {
+  repeated Item items = 1;
+  string checkout_key = 2; // Internal, stable across retries for one cart revision.
+}
+message Order {
+  int64 id = 1;
+  repeated Item items = 2;
+  int64 total_price = 3;
+  string status = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+message OrderList { repeated Order orders = 1; }
+message ChangeStatus {
+  int64 id = 1;
+  string status = 2;
+}
+message Event {
+  string status = 1;
+  google.protobuf.Timestamp changed_at = 2;
+}
+message StatusHistory { repeated Event events = 1; }
