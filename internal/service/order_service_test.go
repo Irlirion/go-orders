@@ -30,7 +30,7 @@ func (f *fakeRepo) List(context.Context) ([]order.Order, error) {
 	}
 	return []order.Order{f.saved}, nil
 }
-func (f *fakeRepo) Update(_ context.Context, o order.Order) (order.Order, error) {
+func (f *fakeRepo) UpdateStatus(_ context.Context, _ order.Status, o order.Order) (order.Order, error) {
 	f.saved = o
 	return o, nil
 }
@@ -39,6 +39,7 @@ func TestCreateInvalid(t *testing.T) {
 	for name, items := range map[string][]order.Item{
 		"empty":             nil,
 		"name":              {{Quantity: 1, Price: 1}},
+		"nul":               {{Name: "a\x00", Quantity: 1, Price: 1}},
 		"spaces":            {{Name: "  ", Quantity: 1, Price: 1}},
 		"zero quantity":     {{Name: "A", Price: 1}},
 		"negative quantity": {{Name: "A", Quantity: -1, Price: 1}},

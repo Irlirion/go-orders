@@ -4,7 +4,7 @@ import (
 	"context"
 	"math"
 	"strings"
-	"sync"
+
 	"time"
 
 	"example.com/order-service/internal/order"
@@ -12,7 +12,6 @@ import (
 
 type OrderService struct {
 	repository order.Repository
-	statusMu   sync.Mutex
 }
 
 func NewOrderService(repository order.Repository) *OrderService {
@@ -25,7 +24,7 @@ func (s *OrderService) Create(ctx context.Context, input order.CreateOrderInput)
 	}
 	var total int64
 	for _, item := range input.Items {
-		if strings.TrimSpace(item.Name) == "" || item.Quantity <= 0 || item.Price <= 0 {
+		if strings.TrimSpace(item.Name) == "" || strings.ContainsRune(item.Name, 0) || item.Quantity <= 0 || item.Price <= 0 {
 			return order.Order{}, order.ErrInvalidOrder
 		}
 		// Check the remaining capacity before multiplying price by quantity.
@@ -34,7 +33,7 @@ func (s *OrderService) Create(ctx context.Context, input order.CreateOrderInput)
 		}
 		total += item.Price * int64(item.Quantity)
 	}
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	return s.repository.Create(ctx, order.Order{
 		Items:      input.Items,
 		TotalPrice: total,
@@ -58,9 +57,6 @@ func (s *OrderService) UpdateStatus(ctx context.Context, id int64, status order.
 	default:
 		return order.Order{}, order.ErrInvalidStatus
 	}
-	// Serialize the read, transition check and write for this in-memory service.
-	s.statusMu.Lock()
-	defer s.statusMu.Unlock()
 	o, err := s.GetByID(ctx, id)
 	if err != nil {
 		return order.Order{}, err
@@ -70,9 +66,10 @@ func (s *OrderService) UpdateStatus(ctx context.Context, id int64, status order.
 	if !allowed {
 		return order.Order{}, order.ErrInvalidStatusTransition
 	}
+	previous := o.Status
 	o.Status = status
-	o.History = append(o.History, order.StatusChange{Status: status, ChangedAt: time.Now().UTC()})
-	return s.repository.Update(ctx, o)
+	o.History = append(o.History, order.StatusChange{Status: status, ChangedAt: time.Now().UTC().Truncate(time.Microsecond)})
+	return s.repository.UpdateStatus(ctx, previous, o)
 }
 
 func (s *OrderService) History(ctx context.Context, id int64) ([]order.StatusChange, error) {

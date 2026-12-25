@@ -1,48 +1,103 @@
 # Сервис заказов
 
-REST API на Go 1.22+ и chi. Заказы хранятся в памяти до перезапуска процесса.
-Сервис возвращает заказы по возрастанию ID. История доступна по отдельному маршруту и начинается с записи new в момент создания.
+REST API на Go 1.22+ и chi. Сервис сохраняет заказы в PostgreSQL через database/sql и lib/pq.
+Список упорядочен по ID, история доступна отдельно и начинается со статуса new.
 
-## Запуск
+## Быстрый запуск
+
+Нужны Docker с Compose v2 и свободные порты 8080 и 55432. Образы используют Go 1.26 и PostgreSQL 16.
 
 ```sh
+git clone https://github.com/Irlirion/go-orders.git
+cd go-orders
+cp .env.example .env
+docker compose up -d --build
+docker compose ps
+curl http://localhost:8080/health
+```
+
+При первом старте на пустом томе PostgreSQL применяет migrations/001_orders.up.sql.
+Compose запускает API после успешной проверки БД. Команда `docker compose down` сохраняет том.
+[Swagger UI](http://localhost:8080/swagger/) загружает JS и CSS с jsDelivr.
+[Swagger JSON](http://localhost:8080/swagger/swagger.json) доступен локально.
+[Обновление документации](docs/README.md).
+
+### Окружение
+
+| Переменная | Назначение |
+|---|---|
+| HTTP_ADDR | Адрес локального процесса, по умолчанию :8080. В Compose порт API опубликован на 127.0.0.1:8080. |
+| DATABASE_URL | Обязательный URL PostgreSQL. Для локального запуска используется localhost:55432, внутри Compose — db:5432. |
+| POSTGRES_PASSWORD | Пароль пользователя orders при инициализации тома. Compose подставляет его в URL API. |
+| TEST_DATABASE_URL | URL отдельной БД orders_test для интеграционных тестов. |
+
+Значения .env.example предназначены только для локального демо. При смене пароля до первого запуска обновите также DATABASE_URL. Для удалённой базы используйте TLS.
+
+### Запуск из исходников
+
+Из корня проекта с подготовленным .env запустите только БД. Если API уже работает в Compose, сначала остановите его командой `docker compose stop api`.
+
+```sh
+docker compose up -d --wait db
+set -a
+. ./.env
+set +a
 go mod download
 make run
 ```
 
-По умолчанию сервер слушает :8080. Другой адрес можно задать через HTTP_ADDR.
-[Swagger UI](http://localhost:8080/swagger/) загружает стили и скрипты с jsDelivr.
-[Спецификация JSON](http://localhost:8080/swagger/swagger.json) читается из каталога `docs/`. Запускайте сервис из корня проекта.
-[Обновление документации](docs/README.md).
+Для отдельной пустой базы укажите её DATABASE_URL и выполните миграцию через psql.
+На уже инициализированном томе Compose повторно применять 001 не нужно.
 
-## Пример работы с пустым хранилищем
+```sh
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_orders.up.sql
+```
+
+Откат удаляет таблицы и данные сервиса. Выполняйте только на одноразовой БД.
+
+```sh
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/001_orders.down.sql
+```
+
+## Демонстрация
+
+Укажите ID из ответа POST. Сумма должна быть 300000. Последняя попытка отмены вернёт 409.
+История до и после перезапуска останется new → processing → completed.
 
 ```sh
 base=http://localhost:8080
-curl "$base/health"
 orders="$base/api/v1/orders"
-curl -i "$orders" -H 'Content-Type: application/json' -d '{"items":[{"name":"Keyboard","quantity":2,"price":500000}]}'
+curl -i "$orders" -H 'Content-Type: application/json' -d '{"items":[{"name":"Keyboard","quantity":2,"price":150000}]}'
+id=1 # замените на полученный ID
 curl "$orders"
-curl "$orders/1"
-curl -i -X PATCH "$orders/1/status" -H 'Content-Type: application/json' -d '{"status":"processing"}'
-curl "$orders/1/history"
+curl "$orders/$id"
+for status in processing completed cancelled; do
+  curl -i -X PATCH "$orders/$id/status" -H 'Content-Type: application/json' -d "{\"status\":\"$status\"}"
+done
+curl "$orders/$id/history"
+docker compose restart api
+docker compose logs api
+curl "$orders/$id"
+curl "$orders/$id/history"
 ```
 
-Первый заказ получает ID 1 и total_price 1000000. После PATCH история содержит new и processing.
-Запросы с неизвестными полями, несколькими JSON-значениями или телом больше 1 МиБ получают 400.
-Пустые и пробельные названия, а также переполнение int64 при расчёте суммы недопустимы.
+## Проверки
 
-## Проверка
+Модульные и HTTP-тесты работают без БД. Для интеграционных тестов запустите db через Compose и один раз создайте отдельную базу. В примере используется пароль из .env.example.
 
 ```sh
-gofmt -l .
-go build ./...
+docker compose exec db createdb -U orders orders_test
+export TEST_DATABASE_URL='postgres://orders:local_demo_only@localhost:55432/orders_test?sslmode=disable'
+go test -count=1 ./...
+go test -race -count=1 ./...
+go test -cover ./internal/service
 go vet ./...
-go test ./...
-go test ./internal/service/... -cover
+go build ./...
 ```
 
-Целевое покрытие service — не менее 80%. В модульных тестах используется подменный репозиторий.
+- TestTransitions проверяет все пары статусов, включая неизвестный целевой статус.
+- TestOrderAPI проверяет маршруты, HTTP-коды, JSON и идентификаторы запросов.
+- TestPostgres создаёт временную схему в orders_test, применяет up/down/up, проверяет чтение, конфликт записей и отмену контекста. Ограничение CHECK имитирует сбой записи истории после изменения заказа. Тест проверяет откат и удаляет временную схему. Без TEST_DATABASE_URL он пропускается.
 
 ## Модель данных
 
@@ -154,7 +209,7 @@ go test ./internal/service/... -cover
 ## Архитектура
 
 ```text
-HTTP request → handler → service → repository → in-memory storage
+HTTP request → handler → service → repository → PostgreSQL
 ```
 
 - `handler` читает HTTP-запрос, валидирует его формат, вызывает сервис и преобразует результат в HTTP-ответ;
@@ -162,8 +217,19 @@ HTTP request → handler → service → repository → in-memory storage
 - `repository` хранит и возвращает данные;
 - зависимости передаются через конструкторы и интерфейсы.
 
-Хранилище защищено RWMutex и копирует срезы позиций и истории. Один экземпляр сервиса
-последовательно выполняет изменения статуса, чтобы параллельные запросы не перезаписывали историю.
+### Данные и транзакции
+
+В orders хранится текущий статус и итоговая сумма. Внешние ключи order_items и order_history ссылаются на orders.id.
+Составной ключ (order_id, position) сохраняет порядок позиций. Индекс истории (order_id, id) помогает читать события одного заказа по порядку даже при одинаковом времени.
+CHECK запрещает неположительные цены и количества. Сервис отклоняет переполнение int64 при расчёте суммы.
+
+Создание заказа, вставка позиций и первой записи истории выполняются в одной транзакции.
+При PATCH сервис проверяет переход. Репозиторий обновляет строку по ID и ожидаемому старому статусу и добавляет событие в той же транзакции.
+Если другой запрос уже изменил статус, UPDATE затронет ноль строк, клиент получит 409. Ошибка до Commit приводит к Rollback.
+
+Контекст запроса проходит от r.Context() через сервис до BeginTx и SQL-запросов.
+При запуске PingContext проверяет соединение за 5 секунд. Пул допускает 20 открытых и 5 простаивающих соединений.
+При SIGINT или SIGTERM сервер прекращает приём запросов, ждёт активные до 10 секунд, затем закрывает оставшиеся соединения и пул БД.
 
 ## Логи
 

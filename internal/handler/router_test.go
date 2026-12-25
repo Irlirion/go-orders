@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -65,7 +66,14 @@ func TestOrderAPI(t *testing.T) {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
 		require.Equal(t, tc.status, w.Code, tc.path)
+		require.True(t, json.Valid(w.Body.Bytes()))
 		require.Contains(t, w.Body.String(), tc.want)
+		if tc.status >= 400 {
+			var response errorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+			require.Equal(t, tc.want, response.Code)
+			require.NotEmpty(t, response.Error)
+		}
 		require.NotEmpty(t, w.Header().Get("X-Request-ID"))
 	}
 }
